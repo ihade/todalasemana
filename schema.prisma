@@ -1,0 +1,479 @@
+// ============================================================
+// BeneficioLocal — Esquema de base de datos (PostgreSQL + PostGIS)
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------------------------------------
+// ENUMS
+// ------------------------------------------------------------
+
+enum UserRole {
+  CLIENT
+  BUSINESS_OWNER
+  BUSINESS_STAFF
+  ADMIN
+  SUPER_ADMIN
+}
+
+enum MembershipStatus {
+  PENDING
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+  IN_REVIEW
+}
+
+enum BillingCycle {
+  MONTHLY
+  ANNUAL
+  ONE_TIME
+}
+
+enum PromotionStatus {
+  DRAFT
+  PENDING_REVIEW
+  PUBLISHED
+  REJECTED
+  PAUSED
+  EXPIRED
+  ARCHIVED
+}
+
+enum PromotionKind {
+  NORMAL
+  FEATURED
+  FLASH
+}
+
+enum WeekDay {
+  MON
+  TUE
+  WED
+  THU
+  FRI
+  SAT
+  SUN
+}
+
+enum ReportReason {
+  EXPIRED
+  MISLEADING
+  OFFENSIVE
+  DUPLICATE
+  OTHER
+}
+
+enum ReportStatus {
+  OPEN
+  REVIEWED
+  DISMISSED
+  ACTION_TAKEN
+}
+
+enum PaymentStatus {
+  SUCCEEDED
+  FAILED
+  REFUNDED
+  PENDING
+}
+
+// ------------------------------------------------------------
+// USUARIOS
+// ------------------------------------------------------------
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  passwordHash  String?
+  fullName      String
+  phone         String?
+  role          UserRole @default(CLIENT)
+  avatarUrl     String?
+  emailVerified Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // Relación con comercio (si es dueño/staff)
+  business      Business? @relation("BusinessOwner")
+  businessId    String?
+
+  favorites     Favorite[]
+  votes         Vote[]
+  reports       Report[]
+  notifications Notification[]
+  auditLogs     AuditLog[]       @relation("AuditActor")
+
+  @@index([email])
+  @@map("users")
+}
+
+// ------------------------------------------------------------
+// COMERCIO
+// ------------------------------------------------------------
+
+model Business {
+  id               String   @id @default(cuid())
+  ownerId          String   @unique
+  owner            User     @relation("BusinessOwner", fields: [ownerId], references: [id])
+
+  // Datos fiscales y comerciales obligatorios
+  commercialName   String
+  legalName        String
+  taxId            String   // RFC
+  fiscalAddress    String
+  city             String
+  state            String
+  postalCode       String
+  email            String
+  whatsapp         String
+  website          String?
+  socialLinks      Json?    // { instagram, facebook, tiktok }
+  businessType     String   // giro comercial
+  generalSchedule  String?  // horario general (texto libre / JSON)
+  logoUrl          String?
+
+  // Coordenadas principales (matriz)
+  latitude         Float
+  longitude        Float
+
+  verified         Boolean  @default(false)
+  suspended        Boolean  @default(false)
+  suspendedReason  String?
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  branches         Branch[]
+  memberships      Membership[]
+  promotions       Promotion[]
+  auditLogs        AuditLog[]     @relation("AuditBusiness")
+
+  @@index([city, state])
+  @@index([businessType])
+  @@map("businesses")
+}
+
+model Branch {
+  id            String   @id @default(cuid())
+  businessId    String
+  business      Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  name          String
+  address       String
+  city          String
+  state         String
+  postalCode    String
+  latitude      Float
+  longitude     Float
+  schedule      Json?    // { mon: "9:00-18:00", ... }
+  contactPhone  String?
+  contactName   String?
+  active        Boolean  @default(true)
+
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  promotionBranches PromotionBranch[]
+
+  @@index([businessId])
+  @@index([latitude, longitude])
+  @@map("branches")
+}
+
+// ------------------------------------------------------------
+// MEMBRESÍAS Y PAGOS
+// ------------------------------------------------------------
+
+model Plan {
+  id            String       @id @default(cuid())
+  name          String
+  description   String?
+  price         Decimal      @db.Decimal(10, 2)
+  currency      String       @default("MXN")
+  billingCycle  BillingCycle
+  maxBranches   Int?         // null = ilimitado
+  featuredCredits Int        @default(0) // créditos de "destacado" incluidos
+  paypalPlanId  String?      // ID de plan en PayPal
+  active        Boolean      @default(true)
+
+  memberships   Membership[]
+
+  @@map("plans")
+}
+
+model Membership {
+  id                  String            @id @default(cuid())
+  businessId          String
+  business            Business          @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  planId              String
+  plan                Plan              @relation(fields: [planId], references: [id])
+
+  status              MembershipStatus  @default(PENDING)
+  paypalSubscriptionId String?          @unique
+  startedAt           DateTime?
+  currentPeriodEnd    DateTime?
+  gracePeriodEndsAt   DateTime?
+  cancelledAt         DateTime?
+
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+
+  payments            Payment[]
+
+  @@index([businessId])
+  @@index([status])
+  @@map("memberships")
+}
+
+model Payment {
+  id             String        @id @default(cuid())
+  membershipId   String
+  membership     Membership    @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+
+  amount         Decimal       @db.Decimal(10, 2)
+  currency       String        @default("MXN")
+  status         PaymentStatus
+  paypalOrderId  String?
+  paypalEventId  String?       @unique // idempotencia de webhooks
+  rawPayload     Json?
+  paidAt         DateTime?
+
+  createdAt      DateTime      @default(now())
+
+  @@index([membershipId])
+  @@map("payments")
+}
+
+// ------------------------------------------------------------
+// TAXONOMÍA
+// ------------------------------------------------------------
+
+model Category {
+  id            String        @id @default(cuid())
+  name          String        @unique
+  slug          String        @unique
+  icon          String?
+  order         Int           @default(0)
+
+  subcategories Subcategory[]
+  promotions    Promotion[]
+
+  @@map("categories")
+}
+
+model Subcategory {
+  id          String     @id @default(cuid())
+  categoryId  String
+  category    Category   @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  name        String
+  slug        String
+  order       Int        @default(0)
+
+  promotions  Promotion[]
+
+  @@unique([categoryId, slug])
+  @@map("subcategories")
+}
+
+model BenefitType {
+  id          String      @id @default(cuid())
+  name        String      @unique
+  slug        String      @unique
+  description String?
+  icon        String?
+
+  promotions  Promotion[]
+
+  @@map("benefit_types")
+}
+
+// ------------------------------------------------------------
+// PROMOCIONES
+// ------------------------------------------------------------
+
+model Promotion {
+  id               String          @id @default(cuid())
+  businessId       String
+  business         Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  categoryId       String
+  category         Category        @relation(fields: [categoryId], references: [id])
+  subcategoryId    String?
+  subcategory      Subcategory?    @relation(fields: [subcategoryId], references: [id])
+  benefitTypeId    String
+  benefitType      BenefitType     @relation(fields: [benefitTypeId], references: [id])
+
+  title            String
+  description      String
+  images           String[]        // URLs (1 a 5)
+  kind             PromotionKind   @default(NORMAL)
+  status           PromotionStatus @default(DRAFT)
+
+  discountLabel    String?         // ej. "30% OFF", "2x1"
+  promoCode        String?
+  callToAction     String          @default("Ver promoción")
+  restrictions     String?
+  usageLimit       Int?            // cupo limitado
+  usageCount       Int             @default(0)
+
+  startDate        DateTime
+  endDate          DateTime
+  isFlash          Boolean         @default(false)
+  flashStartsAt    DateTime?
+  flashEndsAt      DateTime?
+  flashRadiusKm    Float?          // radio de visibilidad geolocalizada
+
+  whatsappLink     String?
+
+  rejectionReason  String?
+  reviewedById     String?
+  reviewedAt       DateTime?
+
+  viewsCount       Int             @default(0)
+  savesCount       Int             @default(0)
+  whatsappClicks   Int             @default(0)
+  votesAverage     Float           @default(0)
+  votesCount       Int             @default(0)
+
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  schedules        PromotionSchedule[]
+  branches         PromotionBranch[]
+  votes            Vote[]
+  favorites        Favorite[]
+  reports          Report[]
+
+  @@index([businessId])
+  @@index([status])
+  @@index([categoryId, subcategoryId])
+  @@index([startDate, endDate])
+  @@index([isFlash])
+  @@map("promotions")
+}
+
+// Días/horarios en los que aplica la promoción
+model PromotionSchedule {
+  id          String    @id @default(cuid())
+  promotionId String
+  promotion   Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  weekDay     WeekDay
+  startTime   String    // "09:00"
+  endTime     String    // "18:00"
+
+  @@index([promotionId])
+  @@map("promotion_schedules")
+}
+
+// Tabla puente: una promo puede aplicar en N sucursales
+model PromotionBranch {
+  id          String    @id @default(cuid())
+  promotionId String
+  promotion   Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  branchId    String
+  branch      Branch    @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([promotionId, branchId])
+  @@map("promotion_branches")
+}
+
+// ------------------------------------------------------------
+// INTERACCIÓN DEL CLIENTE
+// ------------------------------------------------------------
+
+model Vote {
+  id          String    @id @default(cuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  promotionId String
+  promotion   Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+
+  stars       Int       // 1-5
+  helpful     Boolean   @default(false)
+  suspicious  Boolean   @default(false) // marcado por sistema anti-fraude
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([userId, promotionId])
+  @@index([promotionId])
+  @@map("votes")
+}
+
+model Favorite {
+  id          String    @id @default(cuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  promotionId String
+  promotion   Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  createdAt   DateTime  @default(now())
+
+  @@unique([userId, promotionId])
+  @@map("favorites")
+}
+
+model Report {
+  id          String       @id @default(cuid())
+  userId      String
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  promotionId String
+  promotion   Promotion    @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  reason      ReportReason
+  comment     String?
+  status      ReportStatus @default(OPEN)
+  createdAt   DateTime     @default(now())
+
+  @@index([promotionId])
+  @@index([status])
+  @@map("reports")
+}
+
+// ------------------------------------------------------------
+// NOTIFICACIONES, AUDITORÍA, CONFIGURACIÓN
+// ------------------------------------------------------------
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  body      String
+  type      String   // "promo_approved" | "promo_expiring" | "nearby_flash" | ...
+  read      Boolean  @default(false)
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  @@index([userId, read])
+  @@map("notifications")
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  actorId     String
+  actor       User     @relation("AuditActor", fields: [actorId], references: [id])
+  businessId  String?
+  business    Business? @relation("AuditBusiness", fields: [businessId], references: [id])
+  entityType  String   // "Promotion" | "Business" | "Membership"
+  entityId    String
+  action      String   // "APPROVE" | "REJECT" | "EDIT" | "SUSPEND" ...
+  diff        Json?
+  createdAt   DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
+
+model PlatformSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  @@map("platform_settings")
+}
